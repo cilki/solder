@@ -9,8 +9,8 @@ them:
 
 Beside each binary, `<name>.test` lists the behaviour a merged copy has to
 keep, as bash functions named `test*` that invoke the binary by name. A merge
-rewrites its input in place and keeps no backup, so merge a copy of a fixture
-rather than the committed one.
+writes a new file at the `-o` path and only reads its input, so it can be
+pointed straight at a committed fixture.
 
 
 `aarch64/` holds `libpages.so.1`, a small aarch64 library the extractor's

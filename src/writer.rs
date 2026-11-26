@@ -99,11 +99,13 @@ pub fn build_merged_segment(plan: &mut MergePlan) -> Result<Vec<u8>> {
 ///
 /// The PHT is embedded within the new PT_LOAD segment so PT_PHDR can point to it.
 /// The ELF header is updated in-place to point e_phoff at the new PHT location.
+///
+/// The result goes to `dest.output`; see [`install`] for how it gets there.
 pub fn write_output(
     patched_exe: &[u8],
     plan: &MergePlan,
     merged_seg: &[u8],
-    output_path: &std::path::Path,
+    dest: &Destination,
 ) -> Result<()> {
     use object::elf::{PF_R, PF_W, PF_X, PT_LOAD, PT_PHDR, PT_TLS};
     use object::read::elf::{ElfFile64, ProgramHeader};
@@ -305,7 +307,19 @@ pub fn write_output(
     // PT_DYNAMIC. Now describe it to everything that reads section headers.
     rewrite_section_headers(&mut out, plan, &ext_info, seg_file_offset, &regions)?;
 
-    replace_file(output_path, &out)
+    install(dest, &out)
+}
+
+/// Where the merged binary goes, and what it has to pass on the way.
+pub struct Destination<'a> {
+    /// The executable that was merged. Never written; its mode (and owner,
+    /// where allowed) is what the output is given.
+    pub input: &'a std::path::Path,
+    /// Where the merged binary is put.
+    pub output: &'a std::path::Path,
+    /// Ask the executable's loader to resolve the merge (`--verify`) before
+    /// it is put at `output`.
+    pub verify: bool,
 }
 
 /// One mapping of the merged region: the bytes it covers as offsets from the
@@ -325,30 +339,33 @@ impl MergedRegion {
     }
 }
 
-/// Put `bytes` at `path`, which is the input executable, by writing a
-/// temporary file beside it and renaming that over the top.
+/// Put `bytes` at `dest.output` by writing a temporary file beside it and
+/// renaming that over the top.
 ///
-/// Writing straight to the executable — `fs::write`, which truncates before it
-/// writes — means a write that fails partway leaves the input destroyed, and
-/// `solder` keeps no backup of it. Merging `test/grep` under `ulimit -f 500`
-/// turned the 198K fixture into 500K of garbage that no longer parsed as ELF.
-/// A rename, by contrast, either happened or did not: the path holds the merge
-/// or exactly what it held before.
+/// Writing straight to the path — `fs::write`, which truncates before it
+/// writes — means a write that fails partway leaves whatever was there
+/// destroyed. Merging `test/grep` under `ulimit -f 500` turned the 198K fixture
+/// into 500K of garbage that no longer parsed as ELF. A rename, by contrast,
+/// either happened or did not: the path holds the merge or exactly what it held
+/// before. That is also what lets `--verify` refuse a merge after it has been
+/// written: the temporary file is what the loader is pointed at, and a merge it
+/// rejects never reaches the output path at all.
 ///
 /// It also leaves a copy that something is *running* alone, since the old inode
 /// stays alive as long as it is mapped instead of having the pages a live
-/// process executes from rewritten underneath it. The flip side is that a
-/// hard-linked executable keeps the pre-merge bytes under its other names,
-/// where rewriting in place would have changed what all of them name.
-fn replace_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+/// process executes from rewritten underneath it.
+fn install(dest: &Destination, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
 
-    // A symlink only names the executable; the merge belongs to the file at the
-    // end of it, not to the link, so that is what the rename has to replace —
-    // and the temporary file has to be created in *that* file's directory, both
-    // because a rename cannot cross filesystems and so the two end up with the
-    // same ownership and SELinux context.
-    let target = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    // A symlink only names the file; what is written belongs to the file at
+    // the end of it, not to the link, so that is what the rename has to
+    // replace — and the temporary file has to be created in *that* file's
+    // directory, because a rename cannot cross filesystems. A path that does
+    // not exist yet is the output's own.
+    let target = dest
+        .output
+        .canonicalize()
+        .unwrap_or_else(|_| dest.output.to_owned());
     let dir = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => std::path::Path::new("."),
@@ -358,8 +375,8 @@ fn replace_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes)
             .with_context(|| format!("writing {}", temp.display()))?;
 
-        // Carry over the mode, and the owner and group where we are allowed to.
-        // A fresh file is 0o600 and owned by whoever ran `solder`, so without
+        // Carry over the input's mode, and its owner and group where we are
+        // allowed to. A fresh file is 0o600 and owned by whoever ran `solder`, so without
         // this the merge would narrow who can run the executable and, under
         // `sudo`, hand it to root. Owner-execute is added in case the input
         // somehow lacked it; the mode is otherwise left exactly as it was,
@@ -378,8 +395,7 @@ fn replace_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            // Still the input's: nothing has replaced it yet.
-            let metadata = std::fs::metadata(&target).ok();
+            let metadata = std::fs::metadata(dest.input).ok();
             if let Some(m) = metadata.as_ref() {
                 // Only root may give a file away, so a failure here is the
                 // ordinary case of merging a file you own. This has to come
@@ -401,8 +417,12 @@ fn replace_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
             .with_context(|| format!("flushing {}", temp.display()))?;
         drop(file);
 
+        if dest.verify {
+            crate::verify::check(&temp, dest.output, bytes)?;
+        }
+
         std::fs::rename(&temp, &target)
-            .with_context(|| format!("replacing {} with {}", target.display(), temp.display()))
+            .with_context(|| format!("moving {} to {}", temp.display(), target.display()))
     })();
 
     if written.is_err() {
@@ -418,8 +438,8 @@ fn replace_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 ///
 /// It is created 0o600 rather than at the default 0o666-minus-umask, which is
 /// world-readable almost everywhere: between here and the `chmod` in
-/// [`replace_file`] the file holds the whole merged binary, and a 0o700 input's
-/// bytes are not for anyone who happens to look in the directory. `replace_file`
+/// [`install`] the file holds the whole merged binary, and a 0o700 input's
+/// bytes are not for anyone who happens to look in the directory. `install`
 /// widens it to the input's own mode before the rename, so what the merged
 /// executable ends up readable by is unaffected.
 fn create_temp_beside(
@@ -1660,7 +1680,7 @@ mod section_header_tests {
     }
 
     /// Merge the same three units over whatever copy of `test/grep` already
-    /// sits at `dest`, which is how `solder` is used: the input is the output.
+    /// sits at `dest`, writing the result back over it.
     fn merge_grep_over(dest: &Path) -> MergePlan {
         merge_grep_over_with(dest, InitFiniArrays::default(), &[])
     }
@@ -1677,7 +1697,7 @@ mod section_header_tests {
         merge_into(
             mapped.bytes(),
             &crate::arch::X86_64,
-            dest,
+            &over(dest),
             init_fini,
             lib_order,
         )
@@ -1688,7 +1708,7 @@ mod section_header_tests {
     fn merge_into(
         exe: &[u8],
         arch: &'static crate::arch::Arch,
-        dest: &Path,
+        dest: &Destination,
         init_fini: InitFiniArrays,
         lib_order: &[PathBuf],
     ) -> MergePlan {
@@ -1783,7 +1803,7 @@ mod section_header_tests {
 
         let out = tempfile::NamedTempFile::new().expect("temp output");
         let seg = build_merged_segment(&mut plan).expect("build merged segment");
-        write_output(exe, &plan, &seg, out.path()).expect("write output");
+        write_output(exe, &plan, &seg, &over(out.path())).expect("write output");
         let bytes = std::fs::read(out.path()).expect("read the merged output back");
         let merged = object::read::elf::ElfFile64::<object::Endianness>::parse(&*bytes)
             .expect("parse the merged output");
@@ -1811,6 +1831,15 @@ mod section_header_tests {
     #[test]
     fn a_symbol_any_slot_needs_strong_is_injected_strong() {
         assert!(!absent_symbol_is_weak(true, true));
+    }
+
+    /// Write the merge over `path`, taking its mode from what was there.
+    fn over(path: &Path) -> Destination<'_> {
+        Destination {
+            input: path,
+            output: path,
+            verify: false,
+        }
     }
 
     /// A merged library's TLS block becomes the executable's `PT_TLS` — a new
@@ -1863,7 +1892,7 @@ mod section_header_tests {
         )
         .expect("plan layout");
         let seg = build_merged_segment(&mut plan).expect("build merged segment");
-        write_output(mapped.bytes(), &plan, &seg, out.path()).expect("write output");
+        write_output(mapped.bytes(), &plan, &seg, &over(out.path())).expect("write output");
         let bytes = std::fs::read(out.path()).expect("read the merged output back");
 
         let merged = object::read::elf::ElfFile64::<object::Endianness>::parse(&*bytes)
@@ -2289,7 +2318,7 @@ mod section_header_tests {
         let second = merge_into(
             &once,
             &crate::arch::X86_64,
-            out.path(),
+            &over(out.path()),
             InitFiniArrays::default(),
             &[],
         );
@@ -2434,7 +2463,13 @@ mod section_header_tests {
         crate::elf_reader::set_load_alignment(&mut exe, PAGE);
 
         let out = tempfile::NamedTempFile::new().expect("temp output");
-        let plan = merge_into(&exe, arch, out.path(), InitFiniArrays::default(), &[]);
+        let plan = merge_into(
+            &exe,
+            arch,
+            &over(out.path()),
+            InitFiniArrays::default(),
+            &[],
+        );
         assert_eq!(plan.page_size, PAGE);
         for boundary in [
             plan.load_address,
@@ -2563,6 +2598,52 @@ mod section_header_tests {
                 & 0o7777;
             assert_eq!(got, mode, "mode {mode:o} became {got:o}");
         }
+    }
+
+    /// Written to a path of its own, the merge leaves the input byte for byte
+    /// as it was, and the new file is runnable by exactly who could run the
+    /// input — a fresh file would otherwise be 0o600, or 0o755 if the mode
+    /// were made up rather than taken from the input.
+    #[cfg(unix)]
+    #[test]
+    fn a_merge_to_a_new_file_leaves_the_input_alone_and_takes_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let input = dir.path().join("grep");
+        std::fs::copy(GREP, &input).expect("seed the input");
+        std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o710))
+            .expect("set the input mode");
+        let output = dir.path().join("grep.merged");
+
+        let exe = std::fs::read(&input).expect("read the input");
+        merge_into(
+            &exe,
+            &crate::arch::X86_64,
+            &Destination {
+                input: &input,
+                output: &output,
+                verify: false,
+            },
+            InitFiniArrays::default(),
+            &[],
+        );
+
+        assert_eq!(
+            std::fs::read(&input).expect("read the input back"),
+            std::fs::read(GREP).expect("read the fixture"),
+            "the input was written to"
+        );
+        let merged = std::fs::read(&output).expect("read the output");
+        object::read::elf::ElfFile64::<object::Endianness>::parse(&*merged)
+            .expect("the output is an ELF file");
+        assert_ne!(merged.len(), exe.len(), "the output is not the merge");
+        let mode = std::fs::metadata(&output)
+            .expect("stat the output")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o710, "the output was given mode {mode:o}");
     }
 
     /// The temporary file the merge is written into holds the whole merged

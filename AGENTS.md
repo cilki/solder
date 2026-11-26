@@ -32,12 +32,11 @@ the quickest way to see what a change did to extraction:
 ./target/release/solder test/md5sum -L test/libs --dry-run
 ```
 
-A real merge rewrites its input in place and keeps no backup, so merge a copy
-and leave the committed fixture alone:
+A real merge writes a new file at the `-o` path and leaves its input alone, so
+it can be pointed straight at a fixture too:
 
 ```bash
-cp test/grep /tmp/grep
-./target/release/solder /tmp/grep -L test/libs -m libpcre2-8.so.0
+./target/release/solder test/grep -L test/libs -m libpcre2-8.so.0 -o /tmp/grep
 /tmp/grep --version
 ```
 

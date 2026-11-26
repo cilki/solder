@@ -88,7 +88,7 @@ makes is bounded; `grep` produces four and `bash` three, wrapped here and with
 their timestamps dropped:
 
 ```console
-$ solder bash -L ./libs
+$ solder bash -L ./libs -o bash.merged
 WARN solder: ./libs/libtinfo.so.6 .data.rel.ro: merged 96 of 12168 bytes from
   offset 4032, up to the next symbol the library defines in it, and 9 pointers
   that root further extraction — because no symbol and no unwind record bounds
@@ -163,40 +163,68 @@ embedded systems where I can't install `nix`, etc.
 ## Usage
 
 ```sh
-# Merge all possible libraries into the executable (in-place)
-solder ./myapp
+# Merge all possible libraries into a new executable (./myapp is left as it was)
+solder ./myapp -o ./myapp.merged
 
 # Merge only specific libraries
-solder ./myapp -m libfoo.so.1 -m libbar.so.2
+solder ./myapp -o ./myapp.merged -m libfoo.so.1 -m libbar.so.2
 
 # A prefix of the soname works too, if you'd rather not spell out the version
-solder ./myapp -m libfoo
+solder ./myapp -o ./myapp.merged -m libfoo
 
 # Add additional library search paths
-solder ./myapp -L /opt/mylibs -L ./libs
+solder ./myapp -o ./myapp.merged -L /opt/mylibs -L ./libs
+
+# Have the dynamic loader check that the merge would start before writing it
+solder ./myapp -o ./myapp.merged --verify
 
 # Preview what would happen without writing output
 solder ./myapp --dry-run
 
 # Report what solder is doing (only warnings and errors are printed by default)
-RUST_LOG=info solder ./myapp
+RUST_LOG=info solder ./myapp -o ./myapp.merged
 ```
 
 A `-m` entry that matches no `DT_NEEDED` soname, or that matches only
 never-mergeable ones, is an error rather than a silent no-op — quietly merging
 a subset of what you asked for is almost never what you wanted.
 
-The executable is replaced in place and no backup is kept, so hold on to a copy
-of anything you can't rebuild. The replacement itself is atomic — the merged
-output is written beside the executable and renamed over it — so a merge that
-fails for any reason, `solder`'s own errors included, leaves the input exactly
-as it was. Two consequences worth knowing about:
+The merge is written to the path `-o` names, which `-o` is required for
+anything but `--dry-run`; the input is only read, and an output that names it —
+directly, through a symlink or through a hard link — is refused. The output
+gets the input's mode (and its owner and group, where `solder` is allowed to set
+them). Writing it is atomic: the merge goes to a temporary file beside the
+output and is renamed into place, so a merge that fails for any reason leaves
+whatever the output path held before untouched.
 
-- A copy of the executable that is already running is unaffected, since the
-  rename gives the path a new file rather than rewriting the one that process is
-  executing from.
-- A hard-linked executable is only merged under the name you passed. The other
-  names keep pointing at the original file.
+### Verifying the merge with `--verify`
+
+Every check `solder` makes is otherwise against its own model of the link: the
+search path it built, its reading of `ld.so.cache`, symbols matched by bare
+name. Where that model and the real loader disagree, the merged binary fails to
+start. `--verify` asks the loader itself, before the output is written: it runs
+the executable's `PT_INTERP` in trace mode on the merge — the check `ldd -r`
+makes, which maps and relocates every dependency without running any of the
+program — and refuses to write the output if it reports an undefined symbol, a
+missing symbol version or a dependency it cannot find:
+
+```console
+$ solder ./app -L ./libs -m liba.so.1 -o ./app.merged --verify
+error: ./app.merged would not start: /lib/ld-linux-aarch64.so.1 reports
+  libb.so.1 => not found
+  undefined symbol: baz	(./app.merged)
+```
+
+Here `libb.so.1` was found through `-L`, which the loader never sees; running
+`solder` with `LD_LIBRARY_PATH=./libs`, as the merged binary would be run, lets
+the check pass. The loader sees the environment `solder` was started in, minus
+`LD_PRELOAD` and `LD_AUDIT`.
+
+`--verify` needs glibc's loader and a host that can run the executable, so it
+is an error on a merge for another architecture, for an executable with no
+`PT_INTERP`, or with musl's loader — rather than a check that silently passes.
+It does not catch failures that only show once the program runs, such as a
+`dlopen` inside the merged code.
 
 ### Library resolution
 

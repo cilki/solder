@@ -10,6 +10,7 @@ mod relocator;
 mod symbol_analysis;
 mod tls;
 mod types;
+mod verify;
 mod writer;
 
 use std::collections::{HashMap, HashSet};
@@ -33,8 +34,18 @@ use symbol_analysis::{LibrarySearch, RelaTables, collect_imports, parse_dynamic}
              merged libraries no longer need to be present at runtime."
 )]
 struct Cli {
-    /// ELF executable to merge libraries into (modified in-place)
+    /// ELF executable to merge libraries into (read only; never modified)
     input: PathBuf,
+
+    /// Where to write the merged executable. Required unless --dry-run; it
+    /// may not name the input
+    #[arg(
+        short = 'o',
+        long = "output",
+        value_name = "PATH",
+        required_unless_present = "dry_run"
+    )]
+    output: Option<PathBuf>,
 
     /// Merge only specific libraries (by soname, e.g. libz.so.1).
     /// If omitted, all non-excluded DT_NEEDED libraries are merged.
@@ -49,6 +60,12 @@ struct Cli {
     /// Analyse and print the merge plan without writing any output
     #[arg(long)]
     dry_run: bool,
+
+    /// Before writing the output, have the executable's own dynamic loader
+    /// (glibc's, on a host that can run it) resolve every symbol and
+    /// dependency of the merge, and refuse to write it if anything is missing
+    #[arg(long, conflicts_with = "dry_run")]
+    verify: bool,
 }
 
 fn main() {
@@ -79,6 +96,10 @@ fn run() -> Result<()> {
     let mut library_path = cli.library_path.clone();
     if let Ok(sysroot) = std::env::var("SYSROOT") {
         library_path.insert(0, PathBuf::from(sysroot).join("lib"));
+    }
+
+    if let Some(output) = &cli.output {
+        refuse_output_over_input(&cli.input, output)?;
     }
 
     // ── Step 0: load and validate the input executable ───────────────────────
@@ -380,7 +401,20 @@ fn run() -> Result<()> {
 
     // ── Step 6: build merged segment + write output ────────────────────────────
     let merged_seg = writer::build_merged_segment(&mut plan)?;
-    writer::write_output(&patched_exe, &plan, &merged_seg, &cli.input)?;
+    let output = cli
+        .output
+        .as_deref()
+        .context("an output path is required to write the merge")?;
+    writer::write_output(
+        &patched_exe,
+        &plan,
+        &merged_seg,
+        &writer::Destination {
+            input: &cli.input,
+            output,
+            verify: cli.verify,
+        },
+    )?;
 
     if plan.is_pie {
         info!(
@@ -392,10 +426,41 @@ fn run() -> Result<()> {
     info!(
         symbols=imports.len(),
         bytes=merged_seg.len(),
-        output=%cli.input.display(),
+        output=%output.display(),
         "Merge complete"
     );
 
+    Ok(())
+}
+
+/// Refuse an output path that names the input executable, through whatever
+/// path, link or hard link: the merge writes a new file and leaves the input as
+/// it was, so the input is still there to merge again — or to fall back on —
+/// whatever becomes of the output.
+fn refuse_output_over_input(input: &std::path::Path, output: &std::path::Path) -> Result<()> {
+    let (Ok(input_meta), Ok(output_meta)) = (std::fs::metadata(input), std::fs::metadata(output))
+    else {
+        // An output that does not exist yet cannot be the input.
+        return Ok(());
+    };
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        (input_meta.dev(), input_meta.ino()) == (output_meta.dev(), output_meta.ino())
+    };
+    #[cfg(not(unix))]
+    let same = {
+        let _ = (input_meta, output_meta);
+        input.canonicalize().ok() == output.canonicalize().ok()
+    };
+    if same {
+        anyhow::bail!(
+            "the output {} is the input {}; solder writes the merge to a new file \
+             and leaves the input unchanged, so name a different output",
+            output.display(),
+            input.display()
+        );
+    }
     Ok(())
 }
 
@@ -686,6 +751,60 @@ fn render_merge_plan(
     say!("Dry run: {} left unchanged", input.display());
 
     report
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::{Cli, refuse_output_over_input};
+    use clap::Parser;
+
+    /// The input is never the thing written, whichever name the output
+    /// reaches it by: the same path, a symlink to it, or a hard link.
+    #[cfg(unix)]
+    #[test]
+    fn an_output_that_is_the_input_by_any_name_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let input = dir.path().join("app");
+        std::fs::write(&input, b"\x7fELF").expect("seed the input");
+        let symlink = dir.path().join("app-link");
+        std::os::unix::fs::symlink(&input, &symlink).expect("symlink the input");
+        let hard_link = dir.path().join("app-hard");
+        std::fs::hard_link(&input, &hard_link).expect("hard link the input");
+
+        for output in [&input, &symlink, &hard_link] {
+            assert!(
+                refuse_output_over_input(&input, output).is_err(),
+                "{} was accepted as the output",
+                output.display()
+            );
+        }
+    }
+
+    /// A path that does not exist yet, or holds some other file, is fine:
+    /// writing there is what `-o` is for.
+    #[test]
+    fn any_other_output_is_accepted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let input = dir.path().join("app");
+        std::fs::write(&input, b"\x7fELF").expect("seed the input");
+        let other = dir.path().join("other");
+        std::fs::write(&other, b"\x7fELF").expect("seed another file");
+
+        refuse_output_over_input(&input, &dir.path().join("app.merged"))
+            .expect("a new path is accepted");
+        refuse_output_over_input(&input, &other).expect("another file is accepted");
+    }
+
+    /// A real merge has nowhere to go without `-o`; `--dry-run` writes
+    /// nothing, so it needs none — and `--verify` checks a file it does not
+    /// write, so it makes no sense with it.
+    #[test]
+    fn only_a_dry_run_goes_without_an_output() {
+        assert!(Cli::try_parse_from(["solder", "app"]).is_err());
+        assert!(Cli::try_parse_from(["solder", "app", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["solder", "app", "-o", "out", "--verify"]).is_ok());
+        assert!(Cli::try_parse_from(["solder", "app", "--dry-run", "--verify"]).is_err());
+    }
 }
 
 /// What `solder --dry-run` prints, and what happens to it when stdout will not
