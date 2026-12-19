@@ -52,7 +52,7 @@ type FastSet<T> = rustc_hash::FxHashSet<T>;
 /// `PathBuf` walks the whole path string every time, which made hashing alone
 /// a quarter of the run on `test/md5sum` + `libcrypto.so.3`. Interning the
 /// path once leaves a `u32` to hash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct LibId(u32);
 
 /// Key used to deduplicate units during BFS.
@@ -185,6 +185,9 @@ struct ExtractionState {
     /// whether every library making such a call imports it weak (see
     /// [`Extraction::weak_externals`]).
     called_externals: FastMap<String, bool>,
+    /// Where each extracted text unit sat in its library, which is the order
+    /// the code goes out in (see [`order_code_as_in_its_library`]).
+    text_origins: FastMap<UnitId, (LibId, u64)>,
     /// What the PLT stub at each address resolved to, so a stub is resolved
     /// once rather than once per call site (see [`plt_reference`]).
     plt_refs: FastMap<(LibId, u64), Option<RelocTarget>>,
@@ -499,6 +502,7 @@ pub fn extract_units(
         blob_reloc_offsets: FastMap::default(),
         units_at: FastMap::default(),
         called_externals: FastMap::default(),
+        text_origins: FastMap::default(),
         plt_refs: FastMap::default(),
         got_slot_fixups: Vec::new(),
         tls_slot_fixups: Vec::new(),
@@ -574,6 +578,9 @@ pub fn extract_units(
     // section can give back the run below the first byte anything references.
     trim_unreferenced_prefixes(&mut state);
 
+    // Nothing looks a unit up by its position again either.
+    order_code_as_in_its_library(&mut state.units, &state.text_origins);
+
     // A block is only read for a TLS slot being copied, and a slot that could
     // not be is the end of the extraction, so these are exactly the libraries
     // a copied slot reaches into.
@@ -595,6 +602,27 @@ pub fn extract_units(
             .filter_map(|(name, weak)| weak.then_some(name))
             .collect(),
     })
+}
+
+/// Put the text units in the order their libraries had them, one library
+/// after another, leaving every other unit where it was.
+///
+/// The layout packs the code in the order of `units`, and extraction finds
+/// it breadth first, which scatters a library's neighbours across the whole
+/// merged run. Neighbours are what the short aarch64 forms are for: a literal
+/// `ldr` (±1 MiB) reaching the constants assembly keeps in `.text`, or an
+/// `adr`. With libcrypto.so.3's 4 MiB of code merged, bsaes's XTS masks went
+/// out 1.1 MiB from the `ldr q8` that loads them and the merge failed. The
+/// library's linker had already kept every such pair in reach, and a subset
+/// of its code laid out in the same order keeps every distance at most what
+/// it was, give or take the veneers the units gained.
+fn order_code_as_in_its_library(
+    units: &mut [ExtractedUnit],
+    text_origins: &FastMap<UnitId, (LibId, u64)>,
+) {
+    // Every other unit sorts first and keeps its relative order, and the
+    // layout separates the kinds again anyway.
+    units.sort_by_key(|unit| text_origins.get(&unit.id).copied());
 }
 
 /// Everything collecting one unit's relocations produces: the relocations
@@ -1203,6 +1231,9 @@ fn process_symbol(key: &UnitKey, id: UnitId, state: &mut ExtractionState) -> Res
     // Register this unit under the id reserved for it.
     let relocations = state.take_unit_relocs(id, &mut bytes, relocs);
 
+    if section_kind == SectionKind::Text {
+        state.text_origins.insert(id, (key.lib, sym_vaddr));
+    }
     state.push_unit(ExtractedUnit {
         id,
         name: key.sym.clone(),
@@ -3234,6 +3265,7 @@ mod tests {
             blob_reloc_offsets: FastMap::default(),
             units_at: FastMap::default(),
             called_externals: FastMap::default(),
+            text_origins: FastMap::default(),
             plt_refs: FastMap::default(),
             got_slot_fixups: Vec::new(),
             tls_slot_fixups: Vec::new(),
@@ -5770,6 +5802,71 @@ mod tests {
                 reloc.offset_within_unit
             );
         }
+    }
+
+    /// Extraction finds a library's code breadth first, and the layout packs
+    /// it in the order it is handed over; ordering it by where it sat in the
+    /// library is what keeps a short-range reference between neighbours in
+    /// reach (bsaes's `ldr q8` to its XTS masks in aarch64 libcrypto). Every
+    /// text unit has to come out at the address its symbol has, in ascending
+    /// order, and every other unit where it was.
+    #[test]
+    fn code_goes_out_in_the_order_its_library_had_it() {
+        let lib = test_lib("libcrypto.so.3");
+        let mut state = test_state();
+        let key = key_in(&mut state, &lib, "EVP_sha256");
+        let lib_id = key.lib;
+        state.reserve(key);
+        while let Some((key, id)) = state.worklist.pop_front() {
+            process_symbol(&key, id, &mut state)
+                .unwrap_or_else(|e| panic!("extract '{}': {e:#}", key.sym));
+        }
+
+        let bytes = std::fs::read(&lib).expect("read library");
+        let elf = parse_lib(&bytes);
+        let index = state.lib_index(lib_id, &elf).expect("index the library");
+        let lib_handle = Lib {
+            id: lib_id,
+            path: &lib,
+            elf: &elf,
+            index: &index,
+        };
+        let text_addrs = |units: &[ExtractedUnit]| -> Vec<u64> {
+            units
+                .iter()
+                .filter(|u| u.section_kind == SectionKind::Text)
+                .map(|u| {
+                    let (lib, addr) = state.text_origins[&u.id];
+                    assert_eq!(lib, lib_id);
+                    let sym = find_symbol(lib_handle, &u.name).expect("the unit's symbol");
+                    assert_eq!(addr, sym.vaddr, "{}", u.name);
+                    addr
+                })
+                .collect()
+        };
+        let others = |units: &[ExtractedUnit]| -> Vec<UnitId> {
+            units
+                .iter()
+                .filter(|u| u.section_kind != SectionKind::Text)
+                .map(|u| u.id)
+                .collect()
+        };
+
+        let mut units = state.units.clone();
+        let found = text_addrs(&units);
+        assert!(found.len() > 100, "only {} text units", found.len());
+        assert!(
+            !found.is_sorted(),
+            "fixture moved: extraction already finds the code in address order"
+        );
+        let others_found = others(&units);
+        assert!(!others_found.is_empty(), "fixture moved: no data units");
+
+        order_code_as_in_its_library(&mut units, &state.text_origins);
+        let laid = text_addrs(&units);
+        assert!(laid.is_sorted(), "{laid:x?}");
+        assert_eq!(laid.len(), found.len());
+        assert_eq!(others(&units), others_found);
     }
 
     /// `test/aarch64/libpages.so.1`, built from the `libpages.c` beside it.
