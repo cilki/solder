@@ -181,6 +181,10 @@ struct ExtractionState {
     /// is done once per address rather than once per reference to it (see
     /// [`reserve_unit_at`]).
     units_at: FastMap<(LibId, u64), Option<UnitRef>>,
+    /// External symbols merged code calls through a PLT stub, each with
+    /// whether every library making such a call imports it weak (see
+    /// [`Extraction::weak_externals`]).
+    called_externals: FastMap<String, bool>,
     /// What the PLT stub at each address resolved to, so a stub is resolved
     /// once rather than once per call site (see [`plt_reference`]).
     plt_refs: FastMap<(LibId, u64), Option<RelocTarget>>,
@@ -447,6 +451,11 @@ pub struct Extraction {
     /// extraction far larger than the symbols asked for comes from (see
     /// [`DataSectionCopy`]).
     pub data_section_copies: Vec<DataSectionCopy>,
+    /// The external symbols merged code calls that every library calling
+    /// them imports weak, as zstd does its `ZSTD_trace_*` hooks: the slot
+    /// behind such a symbol's trampoline has to stay weak too, or ld.so
+    /// refuses to start a binary the libraries ran in without it.
+    pub weak_externals: HashSet<String>,
 }
 
 /// Extract all symbols transitively reachable from `seeds` (direct imports).
@@ -489,6 +498,7 @@ pub fn extract_units(
         data_section_copies: Vec::new(),
         blob_reloc_offsets: FastMap::default(),
         units_at: FastMap::default(),
+        called_externals: FastMap::default(),
         plt_refs: FastMap::default(),
         got_slot_fixups: Vec::new(),
         tls_slot_fixups: Vec::new(),
@@ -579,6 +589,11 @@ pub fn extract_units(
         tls_slot_fixups: state.tls_slot_fixups,
         tls_blocks,
         data_section_copies: state.data_section_copies,
+        weak_externals: state
+            .called_externals
+            .into_iter()
+            .filter_map(|(name, weak)| weak.then_some(name))
+            .collect(),
     })
 }
 
@@ -1297,6 +1312,9 @@ struct LibIndex {
     /// library's own dynamic relocations. A PLT stub jumps through such a
     /// slot, which is what names the stub (see `plt_target`).
     got_to_name: FastMap<u64, String>,
+    /// The symbols the library imports weak, which it leaves unresolved
+    /// rather than fail to load without.
+    weak_imports: FastSet<String>,
     /// Exact function bounds from `.eh_frame`, which cover code the symbol
     /// tables say nothing about (see `resolve_owning_unit`).
     fdes: crate::eh_frame::FdeTable,
@@ -1498,6 +1516,12 @@ impl LibIndex {
         let mut dyn_relocs = decode_dynamic_relocs(elf, &relr, arch);
         dyn_relocs.sort_by_key(|r| r.offset);
 
+        let weak_imports: FastSet<String> = elf
+            .dynamic_symbols()
+            .filter(|sym| sym.is_undefined() && sym.is_weak())
+            .filter_map(|sym| sym.name().ok().map(str::to_owned))
+            .collect();
+
         let mut got_to_name: FastMap<u64, String> = FastMap::default();
         // Only the explicit entries can name a symbol; the packed ones are all
         // relative.
@@ -1530,6 +1554,7 @@ impl LibIndex {
             text_objects,
             plt_spans,
             got_to_name,
+            weak_imports,
             fdes,
             packed_relative_relocs: relr.len(),
             dyn_relocs,
@@ -1967,6 +1992,11 @@ fn plt_reference(lib: Lib<'_, '_>, addr: u64, state: &mut ExtractionState) -> Op
                 sym: ext_name,
             })
         } else {
+            let weak = lib.index.weak_imports.contains(&ext_name);
+            *state
+                .called_externals
+                .entry(ext_name.clone())
+                .or_insert(true) &= weak;
             RelocTarget::External(ext_name)
         }
     });
@@ -3203,6 +3233,7 @@ mod tests {
             data_section_copies: Vec::new(),
             blob_reloc_offsets: FastMap::default(),
             units_at: FastMap::default(),
+            called_externals: FastMap::default(),
             plt_refs: FastMap::default(),
             got_slot_fixups: Vec::new(),
             tls_slot_fixups: Vec::new(),
@@ -5766,6 +5797,32 @@ mod tests {
                 .unwrap_or_else(|e| panic!("extract '{}': {e:#}", key.sym));
         }
         state
+    }
+
+    /// A call through the PLT to a symbol the library imports weak (`hook`,
+    /// which `traced` null-checks first) is recorded as weak, and one to a
+    /// symbol it imports strong (`required`, which `plain` calls outright)
+    /// is not: that is what decides whether the trampoline's slot lets the
+    /// merged binary start without the symbol.
+    #[test]
+    fn a_call_to_a_weak_import_is_recorded_as_weak() {
+        let lib = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/test/aarch64/libweak.so.1"
+        ));
+        // The library's destructor comes along too, and with it a call to
+        // `__cxa_finalize`, which every library imports weak.
+        let called = |seed: &str| {
+            let mut called: Vec<_> = extract_aarch64_from(&lib, seed)
+                .called_externals
+                .into_iter()
+                .filter(|(name, _)| name != "__cxa_finalize")
+                .collect();
+            called.sort();
+            called
+        };
+        assert_eq!(called("traced"), [("hook".to_owned(), true)]);
+        assert_eq!(called("plain"), [("required".to_owned(), false)]);
     }
 
     /// `test/aarch64/libtls.so.1`, built from `libtls.c` and `libtls-trad.c`.

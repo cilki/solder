@@ -188,7 +188,10 @@ pub struct GotSlotImport {
     pub got_vaddr: u64,
     pub name: String,
     /// Whether an injected `.dynsym` entry is weak, so ld.so tolerates the
-    /// symbol staying unresolved. A trampoline's slot is always strong.
+    /// symbol staying unresolved. A trampoline's slot is weak when every
+    /// merged library that calls the symbol imports it weak: a library guards
+    /// such a call with a null check of its own, and a strong entry would
+    /// fail the load where the library's import did not.
     pub weak: bool,
 }
 

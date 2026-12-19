@@ -62,3 +62,12 @@ label, as OpenSSL's aarch64 MD5 does. It is assembled from `liblabels.S`:
 ```sh
 cc -shared -Wl,-soname,liblabels.so.1 -o liblabels.so.1 liblabels.S
 ```
+
+`libweak.so.1` imports `hook` weak and calls it only once it has checked it
+resolved, as zstd does its `ZSTD_trace_*` hooks, and imports `required`
+strong. It is built from `libweak.c`:
+
+```sh
+cc -O2 -fPIC -fno-section-anchors -shared -Wl,-soname,libweak.so.1 \
+   -o libweak.so.1 libweak.c
+```

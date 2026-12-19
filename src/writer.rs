@@ -1121,9 +1121,9 @@ fn build_extended_segment(
     // Existing .dynsym name → index, for GLOB_DATs against already-present symbols.
     let mut existing_sym_idx: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
-    // Symbols to inject: (name, weak), one per got_imports symbol in neither
-    // the exe's .dynsym nor this list. The first slot for a name decides its
-    // binding, and layout lists the trampolines' strong slots first.
+    // Symbols to inject: (name, weak), one per got_imports symbol not in the
+    // exe's .dynsym. A name is weak only when every slot for it is: one
+    // library importing it strong is enough for ld.so to have insisted on it.
     let mut injects: Vec<(String, bool)> = Vec::new();
 
     if !plan.got_imports.is_empty() || !plan.add_needed.is_empty() {
@@ -1138,10 +1138,12 @@ fn build_extended_segment(
         }
 
         for gi in &plan.got_imports {
-            if !existing_sym_idx.contains_key(&gi.name)
-                && !injects.iter().any(|(n, _)| n == &gi.name)
-            {
-                injects.push((gi.name.clone(), gi.weak));
+            if existing_sym_idx.contains_key(&gi.name) {
+                continue;
+            }
+            match injects.iter_mut().find(|(n, _)| n == &gi.name) {
+                Some((_, weak)) => *weak &= gi.weak,
+                None => injects.push((gi.name.clone(), gi.weak)),
             }
         }
 
@@ -1709,6 +1711,7 @@ mod section_header_tests {
             &elf,
             &[],
             &rela.got_slot_vas(),
+            &std::collections::HashSet::new(),
             arch,
             true,
             init_fini,
@@ -1722,6 +1725,92 @@ mod section_header_tests {
         let seg = build_merged_segment(&mut plan).expect("build merged segment");
         write_output(exe, &plan, &seg, dest).expect("write output");
         plan
+    }
+
+    /// Whether `solder_absent_symbol`, called from merged code through a
+    /// trampoline, comes out of a merge into `test/grep` as a weak `.dynsym`
+    /// entry. `weak_call` says whether every library calling it imported it
+    /// weak; `strong_slot` adds a copied GOT slot some other library holds
+    /// for it strong.
+    fn absent_symbol_is_weak(weak_call: bool, strong_slot: bool) -> bool {
+        use object::{Object, ObjectSymbol};
+
+        let mapped = MappedElf::open(Path::new(GREP)).expect("open test/grep");
+        let exe = mapped.bytes();
+        let elf = object::read::elf::ElfFile64::<object::Endianness>::parse(exe)
+            .expect("parse the executable");
+        let arch = &crate::arch::X86_64;
+        let rela = crate::symbol_analysis::RelaTables::read(&elf, arch).expect("the .rela tables");
+        let weak_externals: std::collections::HashSet<String> = if weak_call {
+            ["solder_absent_symbol".to_owned()].into()
+        } else {
+            Default::default()
+        };
+        let mut plan = plan_layout(
+            vec![unit(
+                0,
+                "fn_a",
+                SectionKind::Text,
+                64,
+                &["memcpy", "solder_absent_symbol"],
+            )],
+            &elf,
+            &[],
+            &rela.got_slot_vas(),
+            &weak_externals,
+            arch,
+            true,
+            InitFiniArrays::default(),
+            &[],
+            Vec::new(),
+            Vec::new(),
+            &std::collections::HashMap::new(),
+        )
+        .expect("plan layout");
+        let slot = plan
+            .got_imports
+            .iter()
+            .find(|gi| gi.name == "solder_absent_symbol")
+            .expect("a fresh slot behind the trampoline")
+            .clone();
+        assert_eq!(slot.weak, weak_call);
+        if strong_slot {
+            plan.got_imports.push(crate::types::GotSlotImport {
+                weak: false,
+                ..slot
+            });
+        }
+
+        let out = tempfile::NamedTempFile::new().expect("temp output");
+        let seg = build_merged_segment(&mut plan).expect("build merged segment");
+        write_output(exe, &plan, &seg, out.path()).expect("write output");
+        let bytes = std::fs::read(out.path()).expect("read the merged output back");
+        let merged = object::read::elf::ElfFile64::<object::Endianness>::parse(&*bytes)
+            .expect("parse the merged output");
+        let syms: Vec<_> = merged
+            .dynamic_symbols()
+            .filter(|s| s.name() == Ok("solder_absent_symbol"))
+            .collect();
+        assert_eq!(syms.len(), 1, "one injected entry");
+        assert!(syms[0].is_undefined());
+        syms[0].is_weak()
+    }
+
+    /// A library guards a call to a symbol it imports weak with a null check
+    /// of its own (zstd's `ZSTD_trace_*` hooks), and ld.so starts it without
+    /// one. The slot behind the merged call's trampoline has to be just as
+    /// optional, or the merged binary fails to start with "undefined symbol".
+    #[test]
+    fn a_trampoline_for_a_weak_import_injects_a_weak_symbol() {
+        assert!(absent_symbol_is_weak(true, false));
+        assert!(!absent_symbol_is_weak(false, false));
+    }
+
+    /// One library importing a symbol strong is enough for ld.so to have
+    /// insisted on it, whichever slot happens to be listed first.
+    #[test]
+    fn a_symbol_any_slot_needs_strong_is_injected_strong() {
+        assert!(!absent_symbol_is_weak(true, true));
     }
 
     /// A merged library's TLS block becomes the executable's `PT_TLS` — a new
@@ -1763,6 +1852,7 @@ mod section_header_tests {
             &elf,
             &[],
             &rela.got_slot_vas(),
+            &std::collections::HashSet::new(),
             arch,
             true,
             InitFiniArrays::default(),

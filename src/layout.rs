@@ -18,12 +18,17 @@ use crate::types::{
 /// `exe_got_vas` maps an external symbol the executable already imports to the
 /// GOT slot ld.so resolves it into (see `RelaTables::got_slot_vas`); a
 /// trampoline for such a symbol reuses that slot instead of allocating one.
+///
+/// `weak_externals` are the external symbols every merged library that calls
+/// one imports weak (see `Extraction::weak_externals`); a fresh slot for one
+/// is weak too, so ld.so leaves it 0 rather than failing the load.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_layout(
     extracted: Vec<ExtractedUnit>,
     exe_elf: &object::read::elf::ElfFile64<'_>,
     imports: &[crate::types::ImportedSymbol],
     exe_got_vas: &HashMap<String, u64>,
+    weak_externals: &HashSet<String>,
     arch: &'static crate::arch::Arch,
     is_pie: bool,
     init_fini: InitFiniArrays,
@@ -160,8 +165,8 @@ pub fn plan_layout(
         trampoline_stubs[stub_idx].target_got_vaddr = got_vaddr;
         got_imports.push(GotSlotImport {
             got_vaddr,
+            weak: weak_externals.contains(&name),
             name,
-            weak: false,
         });
     }
 
@@ -719,6 +724,7 @@ mod tests {
             &exe,
             &[],
             &rela.got_slot_vas(),
+            &HashSet::new(),
             &crate::arch::X86_64,
             is_pie,
             init_fini,

@@ -142,6 +142,7 @@ fn run() -> Result<()> {
         tls_slot_fixups,
         tls_blocks,
         data_section_copies,
+        weak_externals,
     } = extractor::extract_units(imports, &exe_elf, merged_lib_syms, &copy_relocated, arch)?;
 
     for u in &units {
@@ -233,6 +234,7 @@ fn run() -> Result<()> {
         &exe_elf,
         imports,
         &rela.got_slot_vas(),
+        &weak_externals,
         arch,
         is_pie,
         init_fini,
