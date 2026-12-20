@@ -741,7 +741,7 @@ mod dry_run_report_tests {
         ImportedSymbol {
             name: name.to_owned(),
             source_library: PathBuf::from(lib),
-            got_vaddr: 0,
+            slots: Vec::new(),
         }
     }
 

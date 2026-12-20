@@ -57,6 +57,10 @@ pub struct DynRelocTypes {
     pub glob_dat: u32,
     /// `*slot = S`: a PLT GOT slot holding a function's address.
     pub jump_slot: u32,
+    /// `*slot = S + A`: a data word holding a symbol's address, plus an
+    /// offset into it — how a C++ executable's typeinfo points at
+    /// libstdc++'s `__class_type_info` vtable.
+    pub abs64: u32,
     /// Copy the symbol's initial value into the executable's own storage.
     pub copy: u32,
 }

@@ -187,8 +187,9 @@ pub fn plan_layout(
         })
         .collect();
 
-    // Build GOT patches: one per imported symbol.
-    // The patch value is the assigned_vaddr of the corresponding extracted unit.
+    // Build GOT patches: one per word that held an imported symbol's address.
+    // The patch value is the assigned_vaddr of the corresponding extracted
+    // unit, plus whatever offset into it the word held.
     let mut got_patches: Vec<GotPatch> = Vec::new();
     for imp in imports {
         let vaddr = unit_vaddrs
@@ -200,17 +201,19 @@ pub fn plan_layout(
                     imp.source_library.display()
                 )
             })?;
-        let got_file_offset = va_to_file_offset(exe_elf, imp.got_vaddr).with_context(|| {
-            format!(
-                "GOT slot 0x{:x} for '{}' is not in any PT_LOAD segment's file contents",
-                imp.got_vaddr, imp.name
-            )
-        })?;
-        got_patches.push(GotPatch {
-            got_file_offset,
-            got_vaddr: imp.got_vaddr,
-            value: *vaddr,
-        });
+        for slot in &imp.slots {
+            let got_file_offset = va_to_file_offset(exe_elf, slot.vaddr).with_context(|| {
+                format!(
+                    "GOT slot 0x{:x} for '{}' is not in any PT_LOAD segment's file contents",
+                    slot.vaddr, imp.name
+                )
+            })?;
+            got_patches.push(GotPatch {
+                got_file_offset,
+                got_vaddr: slot.vaddr,
+                value: vaddr.wrapping_add_signed(slot.addend),
+            });
+        }
     }
 
     // Plan init/fini arrays if there are any entries to merge
@@ -984,5 +987,60 @@ mod tests {
             with_grep(|exe| relro_downgrade(exe, &plan)).is_none(),
             "a non-PIE merge reported a RELRO downgrade"
         );
+    }
+
+    /// An import is patched into every word that held its address, each with
+    /// its own offset: a GOT slot gets the merged symbol's address, and a
+    /// pointer the executable's data held 16 bytes into it — a typeinfo's
+    /// vtable pointer — gets that address plus 16, not the symbol's start.
+    #[test]
+    fn every_word_holding_an_import_is_patched_with_its_own_addend() {
+        let mapped = MappedElf::open(std::path::Path::new(GREP)).expect("open test/grep");
+        let exe = mapped.parse().expect("parse test/grep");
+        let rela = crate::symbol_analysis::RelaTables::read(&exe, &crate::arch::X86_64)
+            .expect("test/grep .rela tables");
+        // Any two words of test/grep's data will do: what matters is that
+        // each is patched, and with what.
+        let mut words: Vec<u64> = rela.got_slot_vas().into_values().collect();
+        words.sort_unstable();
+        let (slot, pointer) = (words[0], words[1]);
+
+        let imports = [crate::types::ImportedSymbol {
+            name: "table".to_owned(),
+            source_library: PathBuf::from(LIB),
+            slots: vec![
+                crate::types::ImportSlot {
+                    vaddr: slot,
+                    addend: 0,
+                },
+                crate::types::ImportSlot {
+                    vaddr: pointer,
+                    addend: 16,
+                },
+            ],
+        }];
+        let plan = plan_layout(
+            vec![unit(0, "table", SectionKind::ReadOnlyData, 32, &[])],
+            &exe,
+            &imports,
+            &rela.got_slot_vas(),
+            &HashSet::new(),
+            &crate::arch::X86_64,
+            true,
+            InitFiniArrays::default(),
+            &[],
+            Vec::new(),
+            Vec::new(),
+            &HashMap::new(),
+        )
+        .expect("plan layout");
+
+        let table = plan.units[0].assigned_vaddr;
+        let patches: Vec<(u64, u64)> = plan
+            .got_patches
+            .iter()
+            .map(|p| (p.got_vaddr, p.value))
+            .collect();
+        assert_eq!(patches, [(slot, table), (pointer, table + 16)]);
     }
 }

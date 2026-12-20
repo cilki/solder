@@ -71,3 +71,16 @@ strong. It is built from `libweak.c`:
 cc -O2 -fPIC -fno-section-anchors -shared -Wl,-soname,libweak.so.1 \
    -o libweak.so.1 libweak.c
 ```
+
+`abspointers` is an executable linked against `libtable.so.1`, keeping
+`&table[2]` and `twice` in its own data: the linker leaves an
+`R_AARCH64_ABS64` against each symbol (one with an addend of 16), beside the
+GLOB_DAT and JUMP_SLOT that reach the same two symbols, as a C++ executable's
+typeinfo points into libstdc++'s `__class_type_info` vtable. Built from
+`libtable.c` and `abspointers.c`:
+
+```sh
+cc -O2 -fPIC -fno-section-anchors -shared -Wl,-soname,libtable.so.1 \
+   -o libtable.so.1 libtable.c
+cc -O2 -o abspointers abspointers.c -L. -l:libtable.so.1
+```

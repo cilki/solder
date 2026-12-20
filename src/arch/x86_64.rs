@@ -21,8 +21,8 @@ use crate::types::ExtractedReloc;
 pub static X86_64: Arch = {
     use Unliftable::{Copy, Ifunc, Size, Tls};
     use object::elf::{
-        EM_X86_64, GNU_PROPERTY_X86_FEATURE_1_AND, GNU_PROPERTY_X86_ISA_1_NEEDED, R_X86_64_COPY,
-        R_X86_64_DTPMOD64, R_X86_64_DTPOFF32, R_X86_64_DTPOFF64, R_X86_64_GLOB_DAT,
+        EM_X86_64, GNU_PROPERTY_X86_FEATURE_1_AND, GNU_PROPERTY_X86_ISA_1_NEEDED, R_X86_64_64,
+        R_X86_64_COPY, R_X86_64_DTPMOD64, R_X86_64_DTPOFF32, R_X86_64_DTPOFF64, R_X86_64_GLOB_DAT,
         R_X86_64_GOTPC32_TLSDESC, R_X86_64_GOTTPOFF, R_X86_64_IRELATIVE, R_X86_64_JUMP_SLOT,
         R_X86_64_RELATIVE, R_X86_64_SIZE32, R_X86_64_SIZE64, R_X86_64_TLSDESC,
         R_X86_64_TLSDESC_CALL, R_X86_64_TLSGD, R_X86_64_TLSLD, R_X86_64_TPOFF32, R_X86_64_TPOFF64,
@@ -35,6 +35,7 @@ pub static X86_64: Arch = {
             relative: R_X86_64_RELATIVE.0,
             glob_dat: R_X86_64_GLOB_DAT.0,
             jump_slot: R_X86_64_JUMP_SLOT.0,
+            abs64: R_X86_64_64.0,
             copy: R_X86_64_COPY.0,
         },
         unliftable_relocs: &[

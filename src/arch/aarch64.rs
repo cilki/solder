@@ -2655,9 +2655,9 @@ fn plt_stub_slot_at(sec_data: &[u8], sec_addr: u64, addr: u64) -> Option<u64> {
 pub static AARCH64: Arch = {
     use Unliftable::{Copy, Ifunc};
     use object::elf::{
-        EM_AARCH64, GNU_PROPERTY_AARCH64_FEATURE_1_AND, R_AARCH64_COPY, R_AARCH64_GLOB_DAT,
-        R_AARCH64_IRELATIVE, R_AARCH64_JUMP_SLOT, R_AARCH64_RELATIVE, R_AARCH64_TLS_DTPMOD,
-        R_AARCH64_TLS_DTPREL, R_AARCH64_TLS_TPREL, R_AARCH64_TLSDESC,
+        EM_AARCH64, GNU_PROPERTY_AARCH64_FEATURE_1_AND, R_AARCH64_ABS64, R_AARCH64_COPY,
+        R_AARCH64_GLOB_DAT, R_AARCH64_IRELATIVE, R_AARCH64_JUMP_SLOT, R_AARCH64_RELATIVE,
+        R_AARCH64_TLS_DTPMOD, R_AARCH64_TLS_DTPREL, R_AARCH64_TLS_TPREL, R_AARCH64_TLSDESC,
     };
 
     Arch {
@@ -2667,9 +2667,10 @@ pub static AARCH64: Arch = {
             relative: R_AARCH64_RELATIVE.0,
             glob_dat: R_AARCH64_GLOB_DAT.0,
             jump_slot: R_AARCH64_JUMP_SLOT.0,
+            abs64: R_AARCH64_ABS64.0,
             copy: R_AARCH64_COPY.0,
         },
-        // Every dynamic relocation AAELF64 defines other than the three above
+        // Every dynamic relocation AAELF64 defines other than the four above
         // and the TLS ones below. Unlike x86-64 there is no SIZE relocation,
         // and the static TLS forms (`TLSGD_ADR_PAGE21` and the rest) are
         // resolved by the linker into instruction fields and GOT slots

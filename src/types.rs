@@ -247,9 +247,20 @@ pub struct ImportedSymbol {
     pub name: String,
     /// Resolved path to the library that defines this symbol.
     pub source_library: PathBuf,
-    /// Virtual address of the 8-byte GOT slot for this symbol: the
-    /// `r_offset` of the JUMP_SLOT or GLOB_DAT relocation that imports it.
-    pub got_vaddr: u64,
+    /// Every 8-byte word of the executable the loader would have filled in
+    /// with this symbol's address: the `r_offset` of each JUMP_SLOT, GLOB_DAT
+    /// or 64-bit absolute relocation naming it. Never empty.
+    pub slots: Vec<ImportSlot>,
+}
+
+/// One word of the executable that holds an imported symbol's address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportSlot {
+    pub vaddr: u64,
+    /// What the word holds past the symbol's address: the relocation's addend
+    /// for a 64-bit absolute one (a typeinfo points 16 bytes into its
+    /// vtable), zero for a GOT slot, which holds the address itself.
+    pub addend: i64,
 }
 
 /// Which kind of section a unit came from.

@@ -10,7 +10,7 @@ use crate::elf_reader::{DynamicTable, MappedElf, dynamic_table_bytes};
 use crate::lib_discovery::{
     LdsoCache, NotFound, expand_dynamic_tokens, is_excluded, resolve_library, soname_base,
 };
-use crate::types::ImportedSymbol;
+use crate::types::{ImportSlot, ImportedSymbol};
 
 /// Parse the dynamic section of an ELF to extract DT_NEEDED, DT_RPATH, and DT_RUNPATH.
 pub struct DynamicInfo {
@@ -408,25 +408,34 @@ pub fn collect_imports(
         });
     }
 
-    // Now walk .rela.plt (all JUMP_SLOT) and the GLOB_DATs of .rela.dyn,
-    // recording the GOT slot of every symbol a mergeable library provides. The
-    // first relocation naming a symbol wins; later ones point at the same slot.
+    // Now walk .rela.plt (all JUMP_SLOT), the GLOB_DATs of .rela.dyn and its
+    // 64-bit absolute entries, recording every word the loader would fill in
+    // with the address of a symbol a mergeable library provides. Each one is
+    // patched with the merged copy's address, and its relocation neutralized
+    // along with the rest of the symbol's.
     let mut imports: Vec<ImportedSymbol> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
 
-    for entry in rela.imports() {
+    for entry in rela.symbol_slots() {
         // A symbol no mergeable library provides is external (glibc etc.).
         let Some(source_library) = sym_to_lib.get(&entry.symbol) else {
             continue;
         };
-        if !seen.insert(entry.symbol.clone()) {
-            continue;
-        }
-        imports.push(ImportedSymbol {
-            name: entry.symbol.clone(),
-            source_library: source_library.clone(),
-            got_vaddr: entry.target_vaddr,
+        let slot = ImportSlot {
+            vaddr: entry.target_vaddr,
+            addend: rela.slot_addend(entry),
+        };
+        let at = *index.entry(entry.symbol.clone()).or_insert_with(|| {
+            imports.push(ImportedSymbol {
+                name: entry.symbol.clone(),
+                source_library: source_library.clone(),
+                slots: Vec::new(),
+            });
+            imports.len() - 1
         });
+        if !imports[at].slots.contains(&slot) {
+            imports[at].slots.push(slot);
+        }
     }
 
     Ok(ImportInfo {
@@ -452,6 +461,8 @@ struct RelaEntry {
     /// Low half of `r_info`: the relocation type, numbered as the executable's
     /// architecture numbers them.
     r_type: u32,
+    /// `r_addend`.
+    addend: i64,
     /// Name of the `.dynsym` symbol the entry refers to, empty if it has none.
     symbol: String,
 }
@@ -563,7 +574,7 @@ impl RelaTables {
     /// is what the loader is still asked to look up: undefined, not weak — a
     /// weak one resolves to zero instead of failing the load — and not merged.
     pub fn loader_resolved_imports(&self, merged: &HashSet<String>) -> BTreeSet<String> {
-        self.imports()
+        self.symbol_slots()
             .map(|entry| entry.symbol.as_str())
             .filter(|name| self.strong_undefined.contains(*name) && !merged.contains(*name))
             .map(str::to_owned)
@@ -581,6 +592,32 @@ impl RelaTables {
         self.jump_slot
             .iter()
             .chain(self.dynamic_of_type(self.arch.reloc.glob_dat))
+    }
+
+    /// Every entry that has the loader write a symbol's address into a word
+    /// of the executable: the import entries above, plus the 64-bit absolute
+    /// relocations `.rela.dyn` carries for pointers in the executable's own
+    /// data — a C++ typeinfo pointing into libstdc++'s `__class_type_info`
+    /// vtable, a table of function pointers into a library.
+    ///
+    /// Those name the merged library's symbols just as a GOT slot does, so a
+    /// merge that took the library away and left one of them behind left the
+    /// loader looking for a symbol nothing defines any more.
+    fn symbol_slots(&self) -> impl Iterator<Item = &RelaEntry> {
+        self.imports().chain(
+            self.dynamic_of_type(self.arch.reloc.abs64)
+                .filter(|e| !e.symbol.is_empty()),
+        )
+    }
+
+    /// What the word an entry of [`Self::symbol_slots`] points at holds past
+    /// the symbol's address.
+    fn slot_addend(&self, entry: &RelaEntry) -> i64 {
+        if entry.r_type == self.arch.reloc.abs64 {
+            entry.addend
+        } else {
+            0
+        }
     }
 
     /// Symbol name → the virtual address of the GOT slot ld.so resolves it
@@ -646,6 +683,7 @@ fn read_rela_table(
     for (i, entry) in data.chunks_exact(RELA_ENTRY_SIZE as usize).enumerate() {
         let r_offset = u64::from_le_bytes(entry[..8].try_into().unwrap());
         let r_info = u64::from_le_bytes(entry[8..16].try_into().unwrap());
+        let addend = i64::from_le_bytes(entry[16..24].try_into().unwrap());
         let Some(symbol) = dynsym_names.get((r_info >> 32) as usize) else {
             continue;
         };
@@ -653,6 +691,7 @@ fn read_rela_table(
             r_info_offset: sh_offset + i as u64 * RELA_ENTRY_SIZE + RELA_R_INFO_OFFSET,
             target_vaddr: r_offset,
             r_type: r_info as u32,
+            addend,
             symbol: (*symbol).to_owned(),
         });
     }
@@ -921,16 +960,17 @@ pub fn unprovided_imports<'a>(
     Some(unprovided.into_iter().map(str::to_owned).collect())
 }
 
-/// For a given set of imported symbols, find the file offsets of their JUMP_SLOT
-/// and GLOB_DAT relocation entries (so we can zero them out later to prevent ld.so
-/// from overwriting our pre-patched GOT entries).
+/// For a given set of imported symbols, find the file offsets of their JUMP_SLOT,
+/// GLOB_DAT and 64-bit absolute relocation entries (so we can zero them out later
+/// to prevent ld.so from overwriting the words the merge pre-patched, or failing
+/// to find the symbol at all once its library is gone).
 ///
-/// JUMP_SLOT relocations are in .rela.plt, GLOB_DAT relocations are in .rela.dyn.
+/// JUMP_SLOT relocations are in .rela.plt, the others in .rela.dyn.
 pub fn find_jump_slot_reloc_offsets(
     rela: &RelaTables,
     imported_names: &HashSet<String>,
 ) -> Vec<u64> {
-    rela.imports()
+    rela.symbol_slots()
         .filter(|entry| imported_names.contains(&entry.symbol))
         .map(|entry| entry.r_info_offset)
         .collect()
@@ -1193,6 +1233,77 @@ mod rela_table_tests {
         };
         let err = format!("{e:#}");
         assert!(err.contains("DT_PLTREL"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod absolute_pointer_tests {
+    use super::*;
+    use crate::elf_reader::MappedElf;
+
+    const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test/aarch64");
+
+    /// `test/aarch64/abspointers` keeps `&table[2]` and `twice` in its own
+    /// data, which the linker leaves as an `R_AARCH64_ABS64` against each
+    /// symbol, besides reaching both through a GOT slot. A C++ executable's
+    /// typeinfo points into libstdc++'s `__class_type_info` vtable the same
+    /// way.
+    ///
+    /// Those pointers name the library's symbols as surely as the GOT slots
+    /// do. Collecting only the slots merged the library away and left the
+    /// pointers' relocations for a loader that no longer had it: the merged
+    /// executable failed with "undefined symbol: twice", and a merged
+    /// patchelf with "undefined symbol: _ZTVN10__cxxabiv117__class_type_infoE".
+    #[test]
+    fn a_pointer_in_the_executables_data_is_an_import_with_its_addend() {
+        let path = Path::new(DIR).join("abspointers");
+        let mapped = MappedElf::open(&path).expect("open the fixture");
+        let exe = mapped.parse().expect("parse the fixture");
+        let arch = &crate::arch::AARCH64;
+        let dyn_info = parse_dynamic(&exe, &path, arch).expect("parse .dynamic");
+        let rela = RelaTables::read(&exe, arch).expect("read the .rela tables");
+        let libs = [PathBuf::from(DIR)];
+        let cache = LdsoCache::load(arch);
+        let search = LibrarySearch::new(&dyn_info, &libs, &cache, arch);
+
+        let filter = ["libtable.so.1".to_owned()];
+        let info = collect_imports(&rela, &search, Some(&filter)).expect("collect imports");
+        let slots = |name: &str| -> Vec<(u64, i64)> {
+            let import = info
+                .imports
+                .iter()
+                .find(|i| i.name == name)
+                .unwrap_or_else(|| panic!("'{name}' is not imported"));
+            let mut slots: Vec<(u64, i64)> =
+                import.slots.iter().map(|s| (s.vaddr, s.addend)).collect();
+            slots.sort_unstable();
+            slots
+        };
+        // The pointers in .data.rel.ro, then the GOT slots, as `readelf -r`
+        // lists them.
+        assert_eq!(slots("table"), [(0x1fd98, 16), (0x1ffc8, 0)]);
+        assert_eq!(slots("twice"), [(0x1fd90, 0), (0x20010, 0)]);
+
+        // Every one of those relocations is neutralized, so the loader is
+        // left nothing to look either symbol up for.
+        let merged: HashSet<String> = ["table", "twice"].map(str::to_owned).into();
+        let neutralized: HashSet<u64> = find_jump_slot_reloc_offsets(&rela, &merged)
+            .into_iter()
+            .collect();
+        let naming_them: HashSet<u64> = rela
+            .jump_slot
+            .iter()
+            .chain(&rela.dynamic)
+            .filter(|e| merged.contains(&e.symbol))
+            .map(|e| e.r_info_offset)
+            .collect();
+        assert_eq!(naming_them.len(), 4);
+        assert_eq!(neutralized, naming_them);
+        let left = rela.loader_resolved_imports(&merged);
+        assert!(
+            !left.contains("table") && !left.contains("twice"),
+            "{left:?}"
+        );
     }
 }
 
@@ -1705,7 +1816,7 @@ mod absorbed_library_tests {
         ImportedSymbol {
             name: name.to_owned(),
             source_library: PathBuf::from("/usr/lib").join(soname),
-            got_vaddr: 0,
+            slots: Vec::new(),
         }
     }
 
