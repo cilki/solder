@@ -2763,10 +2763,101 @@ pub static AARCH64: Arch = {
 fn scan(unit: &TextUnit<'_, '_>) -> Result<UnitScan> {
     let len = code_len(unit.bytes, unit.vaddr, unit.fde_end);
     let data = |addr: u64, len: usize| read_only_data(unit.elf, addr, len);
+    let callee = |addr: u64| match (unit.callee)(addr) {
+        Callee::Local if local_never_returns(unit.elf, addr, unit.callee) => Callee::NoReturn,
+        other => other,
+    };
     Ok(UnitScan {
-        refs: scan_refs(&unit.bytes[..len], unit.vaddr, unit.callee, &data)?,
+        refs: scan_refs(&unit.bytes[..len], unit.vaddr, &callee, &data)?,
         jump_tables: Vec::new(),
     })
+}
+
+/// How many instructions [`never_returns`] follows before it gives up and
+/// takes the function to return. The library-local `noreturn` functions a
+/// compiler leaves out of line (flex's `yy_fatal_error`, an
+/// `xalloc_die`-style wrapper) print a message and call `exit` or `abort`
+/// within a few dozen.
+const NORETURN_SCAN_WORDS: usize = 64;
+
+/// Whether the library's own function at `entry`, in `elf`'s code, can
+/// never return to its caller. See [`never_returns`].
+fn local_never_returns(
+    elf: &object::read::elf::ElfFile64<'_>,
+    entry: u64,
+    callee: &dyn Fn(u64) -> Callee,
+) -> bool {
+    use object::ObjectSection;
+    let Some(section) = crate::elf_reader::section_at_address(elf, entry) else {
+        return false;
+    };
+    if section.kind() != object::SectionKind::Text {
+        return false;
+    }
+    let Ok(code) = section.data() else {
+        return false;
+    };
+    never_returns(code, section.address(), entry, callee)
+}
+
+/// Whether control that enters `code` (loaded at `vaddr`) at `entry` can
+/// never come back out: every path it can take, followed through branches
+/// wherever they go, ends at a call `callee` says does not return, or at a
+/// trap. A `ret`, an indirect branch, a path that runs off `code` or past
+/// [`NORETURN_SCAN_WORDS`] instructions, or a word that is not an
+/// instruction, and it may return.
+///
+/// A compiler places unrelated code straight after a call to a function it
+/// knows never returns, as it does after a call to `exit`. A library's own
+/// `noreturn` functions carry no mark in the binary saying so, but their
+/// code shows it. A call to another of the library's functions is taken to
+/// return here, so a `noreturn` function that only ends in a call to
+/// another one of them is missed, which leaves it as before.
+fn never_returns(code: &[u8], vaddr: u64, entry: u64, callee: &dyn Fn(u64) -> Callee) -> bool {
+    let word_at = |pc: u64| -> Option<u32> {
+        let offset = usize::try_from(pc.checked_sub(vaddr)?).ok()?;
+        let bytes = code.get(offset..offset.checked_add(INSN_LEN)?)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let mut seen = BTreeSet::new();
+    let mut work = vec![entry];
+    while let Some(pc) = work.pop() {
+        if !seen.insert(pc) {
+            continue;
+        }
+        if seen.len() > NORETURN_SCAN_WORDS || pc % INSN_LEN as u64 != 0 {
+            return false;
+        }
+        let Some(insn) = word_at(pc).and_then(decode) else {
+            return false;
+        };
+        let target = insn.operands.iter().find_map(|op| match op {
+            Operand::PCOffset(off) => Some(pc.wrapping_add(*off as u64)),
+            _ => None,
+        });
+        let next = pc + INSN_LEN as u64;
+        use Opcode::*;
+        match insn.opcode {
+            op if is_call(op) => {
+                if target.is_none_or(|t| callee(t) != Callee::NoReturn) {
+                    work.push(next);
+                }
+            }
+            B => match target {
+                Some(t) => work.push(t),
+                None => return false,
+            },
+            Bcc(_) | BCcc(_) | CBZ | CBNZ | TBZ | TBNZ => match target {
+                Some(t) => work.extend([next, t]),
+                None => return false,
+            },
+            UDF | BRK | HLT => {}
+            BR | BRAA | BRAAZ | BRAB | BRABZ | RET | RETAA | RETAB | RETAASPPC | RETABSPPC
+            | RETAASPPCR | RETABSPPCR | ERET | ERETAA | ERETAB | DRPS | Invalid => return false,
+            _ => work.push(next),
+        }
+    }
+    true
 }
 
 /// The `len` bytes at `addr` in `elf`, if they lie inside one read-only data
@@ -3502,6 +3593,95 @@ mod tests {
         // Taken to return, the call falls into the `add` without the page.
         let err = pairing_error(&words);
         assert!(err.contains("both with and without a page in x0"), "{err}");
+    }
+
+    /// Where `exit` is called through, for [`never_returns`].
+    const EXIT: u64 = BASE + 0x2000;
+    /// Another of the library's functions, which returns.
+    const HELPER: u64 = BASE + 0x3000;
+
+    fn exits(at: u64) -> Callee {
+        match at {
+            EXIT => Callee::NoReturn,
+            HELPER => Callee::Local,
+            _ => Callee::External,
+        }
+    }
+
+    /// flex's `yy_fatal_error` in jq's libjq.so.1, as GCC laid it out: print,
+    /// then `exit`, with no `ret`. Its caller put a switch's dispatch
+    /// straight after the call to it, so taken to return it made the switch
+    /// look reachable unbounded and its jump table unreadable, and the
+    /// extraction of `jq_yylex` failed.
+    #[test]
+    fn a_local_function_that_only_ends_in_exit_never_returns() {
+        let yy_fatal_error = [
+            0xaa00_03e3, // 0x00  mov  x3, x0
+            0xa9bf_7bfd, // 0x04  stp  x29, x30, [sp, #-16]!
+            0x9400_0ffe, // 0x08  bl   fprintf (an import, which returns)
+            0x5280_0040, // 0x0c  mov  w0, #2
+            0x9400_07fc, // 0x10  bl   EXIT
+        ];
+        assert!(never_returns(&code(&yy_fatal_error), BASE, BASE, &exits));
+    }
+
+    /// Any way back to the caller, on any path, and the function may return.
+    #[test]
+    fn a_function_with_a_way_back_may_return() {
+        for (words, what) in [
+            (&[0x9400_0c00, RET][..], "a ret after a local call"), // bl HELPER
+            (&[0xb400_0040, 0x9400_07ff, RET][..], "a ret on one branch"), // cbz x0, ret; bl EXIT
+            (&[0xd61f_0000][..], "an indirect branch"),            // br x0
+            (&[0x1400_0400][..], "a tail call off the code"),      // b BASE + 0x1000
+            (&[0xd503_201f][..], "running off the code"),          // nop
+        ] {
+            assert!(!never_returns(&code(words), BASE, BASE, &exits), "{what}");
+        }
+    }
+
+    /// A trap, a loop that never leaves and a branch back on itself before
+    /// the `exit` all end their paths without returning.
+    #[test]
+    fn traps_and_endless_loops_do_not_return() {
+        for (words, what) in [
+            (&[0xd420_7d00][..], "brk #0x3e8"),
+            (&[0x1400_0000][..], "b ."),
+            (&[0xb400_0000, 0x9400_07ff][..], "cbz x0, .; bl EXIT"),
+        ] {
+            assert!(never_returns(&code(words), BASE, BASE, &exits), "{what}");
+        }
+    }
+
+    /// A switch dispatched straight after a call to a local function that
+    /// never returns, as in libjq's `jq_yylex`: the bound the `b.ls` puts on
+    /// the index only holds once the call is known to end its path, and only
+    /// then is the jump table read.
+    #[test]
+    fn a_local_noreturn_call_before_a_switch_lets_its_table_be_read() {
+        let words = [
+            0x7100_041f, // 0x00  cmp  w0, #1
+            0x5400_0049, // 0x04  b.ls 0x0c
+            0x9400_03fe, // 0x08  bl   CALLEE
+            0x1000_0101, // 0x0c  adr  x1, 0x2c (the table)
+            0x3860_4822, // 0x10  ldrb w2, [x1, w0, uxtw]
+            0x1000_0061, // 0x14  adr  x1, 0x20
+            0x8b22_0821, // 0x18  add  x1, x1, w2, uxtb #2
+            0xd61f_0020, // 0x1c  br   x1
+            RET,         // 0x20  case 0
+            RET,         // 0x24  case 1
+            0,           // 0x28
+            0x0000_0100, // 0x2c  table: 0, 1
+        ];
+        let flow = |callee: Callee| {
+            let bytes = code(&words);
+            let data = |addr: u64, len: usize| {
+                let at = usize::try_from(addr - BASE).ok()?;
+                bytes.get(at..at + len).map(<[u8]>::to_vec)
+            };
+            PageFlow::new(&bytes, BASE, &|_| callee, &data).br_targets[7].clone()
+        };
+        assert_eq!(flow(Callee::NoReturn), Some(vec![8, 9]));
+        assert_eq!(flow(Callee::Local), None);
     }
 
     /// The compiler knows nothing of what an import or an indirect call

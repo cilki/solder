@@ -270,7 +270,8 @@ pub enum Callee {
     /// registers held survives in them as far as the compiler knows, and
     /// `x0`/`x1` hold whatever it returns.
     External,
-    /// One of the [`NORETURN_IMPORTS`]: the path ends at the call.
+    /// One of the [`NORETURN_IMPORTS`], or on aarch64 one of the library's
+    /// own functions whose code never returns: the path ends at the call.
     NoReturn,
 }
 
@@ -281,8 +282,9 @@ pub enum Callee {
 ///
 /// Only imports are listed, as a PLT stub names the function it calls; a
 /// library's own `noreturn` functions are not known by any mark in the
-/// binary, and a call to one is taken to return, which is what the
-/// scanners assumed for every call before.
+/// binary. The aarch64 scanner reads them off their code instead (see
+/// `aarch64::never_returns`); elsewhere a call to one is taken to return,
+/// which is what the scanners assumed for every call before.
 pub const NORETURN_IMPORTS: &[&str] = &[
     "abort",
     "exit",
