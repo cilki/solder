@@ -2773,12 +2773,18 @@ fn scan(unit: &TextUnit<'_, '_>) -> Result<UnitScan> {
     })
 }
 
-/// How many instructions [`never_returns`] follows before it gives up and
-/// takes the function to return. The library-local `noreturn` functions a
-/// compiler leaves out of line (flex's `yy_fatal_error`, an
-/// `xalloc_die`-style wrapper) print a message and call `exit` or `abort`
-/// within a few dozen.
-const NORETURN_SCAN_WORDS: usize = 64;
+/// How many instructions [`never_returns`] follows, the callees it looks
+/// into included, before it gives up and takes the function to return. The
+/// library-local `noreturn` functions a compiler leaves out of line print a
+/// message and call `exit` or `abort`: flex's `yy_fatal_error` within a few
+/// dozen, binutils' `_bfd_abort` in libbfd within 67, and CPython's
+/// `fatal_error`, which `_Py_FatalErrorFunc` reaches in 14, within 257.
+const NORETURN_SCAN_WORDS: usize = 512;
+
+/// How many calls deep [`never_returns`] looks into the library's own
+/// functions to see whether they return: one, so a wrapper that ends in a
+/// call to the function that does the exiting is seen not to return.
+const NORETURN_CALL_DEPTH: u32 = 1;
 
 /// Whether the library's own function at `entry`, in `elf`'s code, can
 /// never return to its caller. See [`never_returns`].
@@ -2810,10 +2816,28 @@ fn local_never_returns(
 /// A compiler places unrelated code straight after a call to a function it
 /// knows never returns, as it does after a call to `exit`. A library's own
 /// `noreturn` functions carry no mark in the binary saying so, but their
-/// code shows it. A call to another of the library's functions is taken to
-/// return here, so a `noreturn` function that only ends in a call to
-/// another one of them is missed, which leaves it as before.
+/// code shows it. A call to another of the library's functions ends the
+/// path if that function, followed the same way, never returns either, up to
+/// [`NORETURN_CALL_DEPTH`] calls deep; past that it is taken to return, so a
+/// `noreturn` function further down a chain of them is missed, which leaves
+/// it as before. CPython's `_Py_FatalErrorFunc` only ends in a call to its
+/// `fatal_error`, and `_PyEval_EvalFrameDefault` puts the next opcode's
+/// dispatch straight after its calls to it.
 fn never_returns(code: &[u8], vaddr: u64, entry: u64, callee: &dyn Fn(u64) -> Callee) -> bool {
+    let mut budget = NORETURN_SCAN_WORDS;
+    never_returns_within(code, vaddr, entry, callee, NORETURN_CALL_DEPTH, &mut budget)
+}
+
+/// [`never_returns`], looking `depth` more calls into the library's own
+/// functions, and following at most `budget` more instructions in all.
+fn never_returns_within(
+    code: &[u8],
+    vaddr: u64,
+    entry: u64,
+    callee: &dyn Fn(u64) -> Callee,
+    depth: u32,
+    budget: &mut usize,
+) -> bool {
     let word_at = |pc: u64| -> Option<u32> {
         let offset = usize::try_from(pc.checked_sub(vaddr)?).ok()?;
         let bytes = code.get(offset..offset.checked_add(INSN_LEN)?)?;
@@ -2825,9 +2849,10 @@ fn never_returns(code: &[u8], vaddr: u64, entry: u64, callee: &dyn Fn(u64) -> Ca
         if !seen.insert(pc) {
             continue;
         }
-        if seen.len() > NORETURN_SCAN_WORDS || pc % INSN_LEN as u64 != 0 {
+        if *budget == 0 || pc % INSN_LEN as u64 != 0 {
             return false;
         }
+        *budget -= 1;
         let Some(insn) = word_at(pc).and_then(decode) else {
             return false;
         };
@@ -2839,7 +2864,14 @@ fn never_returns(code: &[u8], vaddr: u64, entry: u64, callee: &dyn Fn(u64) -> Ca
         use Opcode::*;
         match insn.opcode {
             op if is_call(op) => {
-                if target.is_none_or(|t| callee(t) != Callee::NoReturn) {
+                let ends = target.is_some_and(|t| match callee(t) {
+                    Callee::NoReturn => true,
+                    Callee::Local if depth > 0 && t != entry => {
+                        never_returns_within(code, vaddr, t, callee, depth - 1, budget)
+                    }
+                    _ => false,
+                });
+                if !ends {
                     work.push(next);
                 }
             }
@@ -3623,6 +3655,42 @@ mod tests {
             0x9400_07fc, // 0x10  bl   EXIT
         ];
         assert!(never_returns(&code(&yy_fatal_error), BASE, BASE, &exits));
+    }
+
+    /// systemd's `dib_raw_ptr.part.0` in libudev.so.1, the cold half GCC
+    /// split off an assertion: set up the message, then call the library's
+    /// own `log_assert_failed`, which aborts. Taken to return, the call made
+    /// the code after it in `base_remove_entry` look reached without the page
+    /// it is reached with, and the extraction failed. A call to the library's
+    /// function that does return leaves the wrapper returning too, into
+    /// whatever follows the call.
+    #[test]
+    fn a_wrapper_that_ends_in_a_local_noreturn_call_never_returns() {
+        const WORKER: u64 = BASE + 0x0c;
+        let wrapper = |worker_ends: u32| {
+            [
+                0xa9bf_7bfd, // 0x00  stp  x29, x30, [sp, #-16]!
+                0x9400_0002, // 0x04  bl   WORKER
+                RET,         // 0x08  the next function, which GCC put here
+                0x9400_0ffd, // 0x0c  WORKER: bl fprintf (an import)
+                worker_ends, // 0x10
+            ]
+        };
+        let callee = |at: u64| {
+            if at == WORKER {
+                Callee::Local
+            } else {
+                exits(at)
+            }
+        };
+        let exits_at_0x10 = 0x9400_07fc; // bl EXIT
+        assert!(never_returns(
+            &code(&wrapper(exits_at_0x10)),
+            BASE,
+            BASE,
+            &callee
+        ));
+        assert!(!never_returns(&code(&wrapper(RET)), BASE, BASE, &callee));
     }
 
     /// Any way back to the caller, on any path, and the function may return.
