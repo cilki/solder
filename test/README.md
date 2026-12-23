@@ -63,6 +63,15 @@ label, as OpenSSL's aarch64 MD5 does. It is assembled from `liblabels.S`:
 cc -shared -Wl,-soname,liblabels.so.1 -o liblabels.so.1 liblabels.S
 ```
 
+`libnoreturn.so.1` calls its own exported `die`, which only ends in `abort`,
+through its PLT, and has code only another branch reaches straight after the
+call, as systemd's asserts do. It is assembled from `libnoreturn.S`:
+
+```sh
+cc -shared -nostdlib -Wl,-soname,libnoreturn.so.1 -o libnoreturn.so.1 \
+   libnoreturn.S
+```
+
 `libweak.so.1` imports `hook` weak and calls it only once it has checked it
 resolved, as zstd does its `ZSTD_trace_*` hooks, and imports `required`
 strong. It is built from `libweak.c`:

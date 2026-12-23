@@ -1074,7 +1074,7 @@ impl PageFlow {
         let Some(insn) = &self.insns[i] else {
             return (Vec::new(), false);
         };
-        if self.calls[i] == Some(Callee::NoReturn) {
+        if self.calls[i].is_some_and(|callee| !callee.returns()) {
             return (Vec::new(), false);
         }
         let pc = self.pc(i);
@@ -1117,6 +1117,14 @@ impl PageFlow {
     /// function only ever called) is still followed: it starts from what the
     /// function's other indirect branches carried, which is where a jump
     /// table sends it.
+    ///
+    /// Except straight after a [`Callee::SeenNoReturn`] call, in a function
+    /// with no such branch. The callee's code shows it never returns, but its
+    /// declaration need not say so (aspell's `PosibErrBase::handle_err`
+    /// always aborts), and then this is where the compiler had the call
+    /// return to. It never runs, but it goes back into code that does, so it
+    /// carries what the call left, as the compiler had it, rather than
+    /// nothing.
     fn solve<S: Clone>(
         &self,
         entry: S,
@@ -1129,6 +1137,9 @@ impl PageFlow {
         let mut indirect = empty;
         let mut roots: Vec<usize> = Vec::new();
         let mut work: Vec<usize> = Vec::new();
+        let any_indirect = (0..n).any(|i| self.successors(i).1);
+        // The calls that never return followed past nevertheless.
+        let mut resumed = vec![false; n];
         if n > 0 {
             ins[0] = Some(entry);
             work.push(0);
@@ -1136,7 +1147,10 @@ impl PageFlow {
         loop {
             while let Some(i) = work.pop() {
                 let out = step(i, ins[i].as_ref().expect("queued with a state"))?;
-                let (succs, is_indirect) = self.successors(i);
+                let (mut succs, is_indirect) = self.successors(i);
+                if resumed[i] {
+                    succs.push(i + 1);
+                }
                 if is_indirect && join(None, &mut indirect, &out) {
                     for &root in &roots {
                         if join(Some(root), ins[root].as_mut().expect("seeded"), &indirect) {
@@ -1161,6 +1175,15 @@ impl PageFlow {
             let Some(root) = (0..n).find(|&i| ins[i].is_none() && self.insns[i].is_some()) else {
                 break;
             };
+            if !any_indirect
+                && let Some(call) = root.checked_sub(1)
+                && self.calls[call] == Some(Callee::SeenNoReturn)
+                && ins[call].is_some()
+            {
+                resumed[call] = true;
+                work.push(call);
+                continue;
+            }
             roots.push(root);
             ins[root] = Some(indirect.clone());
             work.push(root);
@@ -2747,6 +2770,7 @@ pub static AARCH64: Arch = {
         code: MachineCode {
             scan,
             plt_stub_slot: plt_stub_slot_at,
+            never_returns: local_never_returns,
             veneer_short_branches,
         },
         // GCC's `-fsection-anchors`, on by default at `-O1` and above: see
@@ -2764,7 +2788,7 @@ fn scan(unit: &TextUnit<'_, '_>) -> Result<UnitScan> {
     let len = code_len(unit.bytes, unit.vaddr, unit.fde_end);
     let data = |addr: u64, len: usize| read_only_data(unit.elf, addr, len);
     let callee = |addr: u64| match (unit.callee)(addr) {
-        Callee::Local if local_never_returns(unit.elf, addr, unit.callee) => Callee::NoReturn,
+        Callee::Local if local_never_returns(unit.elf, addr, unit.callee) => Callee::SeenNoReturn,
         other => other,
     };
     Ok(UnitScan {
@@ -2865,7 +2889,7 @@ fn never_returns_within(
         match insn.opcode {
             op if is_call(op) => {
                 let ends = target.is_some_and(|t| match callee(t) {
-                    Callee::NoReturn => true,
+                    Callee::NoReturn | Callee::SeenNoReturn => true,
                     Callee::Local if depth > 0 && t != entry => {
                         never_returns_within(code, vaddr, t, callee, depth - 1, budget)
                     }
@@ -3624,6 +3648,36 @@ mod tests {
         );
         // Taken to return, the call falls into the `add` without the page.
         let err = pairing_error(&words);
+        assert!(err.contains("both with and without a page in x0"), "{err}");
+    }
+
+    /// A callee whose code never returns need not have been declared so, and
+    /// then the compiler put the code it would return to after the call.
+    /// aspell's `find_word_list` spills a page, calls `handle_err`, which
+    /// always aborts, and reloads the page after it to go back into code that
+    /// runs. That reload has to give the page and not nothing, or the join
+    /// with the code that runs is refused.
+    #[test]
+    fn code_after_a_call_only_seen_never_to_return_keeps_its_page() {
+        let words = [
+            ADRP_X0,      // 0x00  adrp x0, 0x410000
+            STR_X0_SP_24, // 0x04
+            0xb400_0082,  // 0x08  cbz  x2, 0x18
+            0x9400_03fd,  // 0x0c  bl   CALLEE
+            LDR_X0_SP_24, // 0x10
+            0x1400_0001,  // 0x14  b    0x18
+            ADD_X0_LO12,  // 0x18  add  x0, x0, #0xff0
+            RET,
+        ];
+        let pairs = |callee: Callee| pair_lo12_refs(&code(&words), BASE, &|_| callee, &no_data);
+        assert_eq!(
+            pairs(Callee::SeenNoReturn).unwrap(),
+            [lo12(0x18, &[0x00], 0x41_0ff0)]
+        );
+        // After a declared `noreturn` function there is nothing to return
+        // to: what follows is entered some other way (a landing pad), with
+        // nothing known of the stack.
+        let err = format!("{:#}", pairs(Callee::NoReturn).unwrap_err());
         assert!(err.contains("both with and without a page in x0"), "{err}");
     }
 

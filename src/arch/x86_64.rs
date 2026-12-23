@@ -100,6 +100,8 @@ pub static X86_64: Arch = {
         code: MachineCode {
             scan,
             plt_stub_slot,
+            // The scanner never asks what a call calls.
+            never_returns: |_, _, _| false,
             veneer_short_branches,
         },
         // GCC has no section anchors for x86-64: each static object is

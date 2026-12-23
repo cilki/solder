@@ -220,6 +220,15 @@ pub struct MachineCode {
     /// `sec_addr` whose bytes are `sec_data`, jumps through; `None` when
     /// there is no stub there (the PLT0 resolver, a misaligned address).
     pub plt_stub_slot: fn(sec_data: &[u8], sec_addr: u64, addr: u64) -> Option<u64>,
+    /// Whether the function at `entry` in a library can never return to its
+    /// caller, going by its code and by what `callee` says the calls in it
+    /// call. `false` where the code does not show it, and on an architecture
+    /// whose scanner has no use for the answer.
+    pub never_returns: fn(
+        elf: &object::read::elf::ElfFile64<'_>,
+        entry: u64,
+        callee: &dyn Fn(u64) -> Callee,
+    ) -> bool,
     /// Send each relocation the unit `bytes` of the symbol `sym` carries in a
     /// field too short to be sure of reaching another unit through a veneer
     /// in the unit that does, rewriting the branch and moving the relocation
@@ -270,9 +279,21 @@ pub enum Callee {
     /// registers held survives in them as far as the compiler knows, and
     /// `x0`/`x1` hold whatever it returns.
     External,
-    /// One of the [`NORETURN_IMPORTS`], or on aarch64 one of the library's
-    /// own functions whose code never returns: the path ends at the call.
+    /// One of the [`NORETURN_IMPORTS`]: the path ends at the call, and the
+    /// compiler knew it does.
     NoReturn,
+    /// A function of this or another merged library whose code never returns
+    /// ([`MachineCode::never_returns`]). The path ends at the call here too,
+    /// but nothing says the function was declared `noreturn`, so what follows
+    /// the call may be code the compiler expected it to return to.
+    SeenNoReturn,
+}
+
+impl Callee {
+    /// Whether the path goes on past the call.
+    pub fn returns(self) -> bool {
+        !matches!(self, Callee::NoReturn | Callee::SeenNoReturn)
+    }
 }
 
 /// Functions a library imports that never return to their caller, which
@@ -280,11 +301,12 @@ pub enum Callee {
 /// their word and places unrelated code straight after the call, so code
 /// following the call is only reached through some other branch.
 ///
-/// Only imports are listed, as a PLT stub names the function it calls; a
-/// library's own `noreturn` functions are not known by any mark in the
-/// binary. The aarch64 scanner reads them off their code instead (see
-/// `aarch64::never_returns`); elsewhere a call to one is taken to return,
-/// which is what the scanners assumed for every call before.
+/// Only imports from libraries that are never merged are listed, as a PLT stub
+/// names the function it calls; a merged library's own `noreturn` functions
+/// are not known by any mark in the binary. On aarch64 they are read off
+/// their code instead (see [`MachineCode::never_returns`]); elsewhere a call
+/// to one is taken to return, which is what the scanners assumed for every
+/// call before.
 pub const NORETURN_IMPORTS: &[&str] = &[
     "abort",
     "exit",

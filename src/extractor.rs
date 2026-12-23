@@ -191,6 +191,10 @@ struct ExtractionState {
     /// What the PLT stub at each address resolved to, so a stub is resolved
     /// once rather than once per call site (see [`plt_reference`]).
     plt_refs: FastMap<(LibId, u64), Option<RelocTarget>>,
+    /// Whether each function merged code calls through a PLT stub, and a
+    /// merged library defines, never returns (see
+    /// [`ExtractionState::export_never_returns`]).
+    noreturn_exports: FastMap<String, bool>,
     /// Copied GOT slots that need a GLOB_DAT in the output (see GotSlotFixup).
     got_slot_fixups: Vec<GotSlotFixup>,
     /// Copied GOT slots the loader fills from a TLS relocation (see
@@ -357,6 +361,51 @@ impl ExtractionState {
         Ok(idx)
     }
 
+    /// Whether a call to `name` through a PLT stub ends up in a merged
+    /// library's function that never returns, read off its code as it is for
+    /// a function called directly (see `arch::MachineCode::never_returns`).
+    ///
+    /// A library calls its own exports through its PLT unless it was linked
+    /// `-Bsymbolic`, so this is how systemd's asserts reach
+    /// `log_assert_failed`, and how libgobject's reach libglib's
+    /// `g_assertion_message_expr`. A function the executable defines as well
+    /// is the executable's, whose code this says nothing about.
+    fn export_never_returns(&mut self, name: &str) -> bool {
+        if self.exe_defined_syms.contains(name) {
+            return false;
+        }
+        let Some(&lib) = self.cross_lib_syms.get(name) else {
+            return false;
+        };
+        if let Some(&known) = self.noreturn_exports.get(name) {
+            return known;
+        }
+        // A library that cannot be read fails the merge when something is
+        // extracted from it; here it only leaves the question open.
+        let found = self.code_never_returns(lib, name).unwrap_or(false);
+        self.noreturn_exports.insert(name.to_string(), found);
+        found
+    }
+
+    /// [`ExtractionState::export_never_returns`] for `name` in `lib`, unmemoized.
+    fn code_never_returns(&mut self, lib: LibId, name: &str) -> Result<bool> {
+        let bytes = self.lib_bytes(lib)?;
+        let elf = object::read::elf::ElfFile64::parse(bytes.bytes())?;
+        let index = self.lib_index(lib, &elf)?;
+        let path = self.lib_path(lib);
+        let lib = Lib {
+            id: lib,
+            path: &path,
+            elf: &elf,
+            index: &index,
+        };
+        let arch = self.arch;
+        let entry = find_symbol(lib, name)?.vaddr;
+        Ok((arch.code.never_returns)(&elf, entry, &|addr| {
+            callee_at(lib, arch, addr, |_| false)
+        }))
+    }
+
     /// Zero the copied GOT slots at `slots` within `bytes` and register a fixup
     /// for each: the copied bytes hold stale library VAs, and ld.so's GLOB_DAT
     /// overwrites them at startup anyway (see `GotSlotFixup`).
@@ -504,6 +553,7 @@ pub fn extract_units(
         called_externals: FastMap::default(),
         text_origins: FastMap::default(),
         plt_refs: FastMap::default(),
+        noreturn_exports: FastMap::default(),
         got_slot_fixups: Vec::new(),
         tls_slot_fixups: Vec::new(),
         tls_blocks: FastMap::default(),
@@ -1019,16 +1069,17 @@ fn process_symbol(key: &UnitKey, id: UnitId, state: &mut ExtractionState) -> Res
     // `arch::MachineCode::scan`.
     let scan = if is_code {
         let arch = state.arch;
+        let state = std::cell::RefCell::new(&mut *state);
         (arch.code.scan)(&TextUnit {
             bytes: &bytes,
             vaddr: sym_vaddr,
             fde_end: function_fde_end(lib.index, sym_vaddr),
             sym: &key.sym,
             elf: lib.elf,
-            callee: &|addr| match plt_target(lib, arch, addr) {
-                None => Callee::Local,
-                Some(name) if NORETURN_IMPORTS.contains(&name.as_str()) => Callee::NoReturn,
-                Some(_) => Callee::External,
+            callee: &|addr| {
+                callee_at(lib, arch, addr, |name| {
+                    state.borrow_mut().export_never_returns(name)
+                })
             },
         })?
     } else {
@@ -1985,6 +2036,23 @@ fn plt_target(lib: Lib<'_, '_>, arch: &Arch, addr: u64) -> Option<String> {
     }
     // Fallback: a symbol defined at this exact address.
     find_symbol_at_address(lib.index, addr)
+}
+
+/// What a call in `lib` to `addr` calls. `never_returns` says whether the
+/// function a PLT stub names, other than one of the [`NORETURN_IMPORTS`], is
+/// known never to return.
+fn callee_at(
+    lib: Lib<'_, '_>,
+    arch: &Arch,
+    addr: u64,
+    never_returns: impl Fn(&str) -> bool,
+) -> Callee {
+    match plt_target(lib, arch, addr) {
+        None => Callee::Local,
+        Some(name) if NORETURN_IMPORTS.contains(&name.as_str()) => Callee::NoReturn,
+        Some(name) if never_returns(&name) => Callee::SeenNoReturn,
+        Some(_) => Callee::External,
+    }
 }
 
 /// The target a call to the PLT stub at `addr` gets, or `None` when `addr` is
@@ -3267,6 +3335,7 @@ mod tests {
             called_externals: FastMap::default(),
             text_origins: FastMap::default(),
             plt_refs: FastMap::default(),
+            noreturn_exports: FastMap::default(),
             got_slot_fixups: Vec::new(),
             tls_slot_fixups: Vec::new(),
             tls_blocks: FastMap::default(),
@@ -6406,6 +6475,56 @@ mod tests {
             );
             assert_eq!(follow(veneer), vaddr_of(target), "branch at {branch:#x}");
         }
+    }
+
+    /// `test/aarch64/libnoreturn.so.1`, built from the `libnoreturn.S` beside
+    /// it: `check` calls the library's own `die`, which only ends in `abort`,
+    /// through the PLT, and reads `value` straight after the call through a
+    /// page only the other branch brings.
+    ///
+    /// The call is seen never to return once a merged library, this one or
+    /// another, is known to define `die`. Not when the executable defines a
+    /// `die` too, since that is the one the call then reaches.
+    #[test]
+    fn a_call_through_the_plt_to_a_merged_function_that_never_returns_ends_its_path() {
+        let lib = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/test/aarch64/libnoreturn.so.1"
+        ));
+        let state = |defined_by_exe: bool| {
+            let mut state = test_state();
+            state.arch = &crate::arch::AARCH64;
+            let id = state.lib_id(&lib);
+            for sym in ["die", "check"] {
+                state.cross_lib_syms.insert(sym.to_string(), id);
+            }
+            if defined_by_exe {
+                state.exe_defined_syms.insert("die".to_string());
+            }
+            state
+        };
+
+        let mut merged = state(false);
+        assert!(merged.export_never_returns("die"));
+        assert!(!merged.export_never_returns("check"));
+        assert!(!merged.export_never_returns("puts"));
+        let check = key_in(&mut merged, &lib, "check");
+        reserve_and_extract(&check, &mut merged).expect("extract check");
+        let unit = merged.units.iter().find(|u| u.name == "check").unwrap();
+        let paired: Vec<u64> = unit
+            .relocations
+            .iter()
+            .filter(|r| matches!(r.target, RelocTarget::DataBlobOffset(..)))
+            .map(|r| r.offset_within_unit)
+            .collect();
+        assert_eq!(paired, [0x18, 0x0c], "the ldr and the adrp it completes");
+
+        let mut overridden = state(true);
+        let check = key_in(&mut overridden, &lib, "check");
+        let err = reserve_and_extract(&check, &mut overridden)
+            .expect_err("the executable's `die` may return");
+        let err = format!("{err:#}");
+        assert!(err.contains("both with and without a page in x20"), "{err}");
     }
 
     /// `test/aarch64/liblabels.so.1`, built from `liblabels.S`.
